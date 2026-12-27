@@ -1,46 +1,26 @@
-#!/bin/bash
-set -e
-mkdir -p /results/$API/$TOOL/$RUN/code-coverage
+#!/usr/bin/env bash
+# Starts Gestão Hospitalar in RESTgym: see /infrastructure/api/restgym-api.sh
+
+source /infrastructure/api/restgym-api.sh
+
+# MongoDB, empty at each start: the API inserts its own sample data when it starts (Instantiation, in its code)
 mkdir -p /data/db
-mkdir -p /results/$API/$TOOL/$RUN/logs
+mongod --fork --logpath /var/log/mongodb.log --dbpath /data/db || restgym_fail "MongoDB did not start."
+restgym_wait_for_port MongoDB 27017
 
-echo "Starting MongoDB..."
-mongod --fork --logpath /var/log/mongodb.log --dbpath /data/db
-echo "Waiting for MongoDB to start..."
-sleep 10
+# The mock of LocationIQ (see mocks/location-iq/README.md): us1.locationiq.com, which the API calls to geocode the address
+# of a new hospital, resolves to the container, where the mock answers on port 443 (HTTPS)
+echo "127.0.0.1 us1.locationiq.com" >> /etc/hosts || restgym_fail "Cannot redirect us1.locationiq.com to the LocationIQ mock."
+restgym_start_service "the LocationIQ mock" python3 /api/mocks/location-iq/locationiq_mock.py --port 443 \
+    --cert /api/mocks/location-iq/certs/server.pem --key /api/mocks/location-iq/certs/server.key \
+    --log "$RESTGYM_RESULTS/logs/location-iq-mock.log"
+restgym_wait_for_port "the LocationIQ mock" 443
 
-echo "Initializing MongoDB database..."
-if [ -f /api/database/init-mongo.js ]; then
-  mongosh HospitalDB /api/database/init-mongo.js || echo "MongoDB initialization completed with warnings"
-fi
-
-echo "Starting JaCoCo coverage collector..."
-sh /infrastructure/jacoco/collect-coverage-interval.sh &
-JACOCO_PID=$!
-
-echo "Starting Gestao Hospitalar API in background..."
-java -javaagent:/infrastructure/jacoco/org.jacoco.agent-0.8.7-runtime.jar=includes=*,output=tcpserver,port=12345,address=* -Dfile.encoding=UTF-8 -Dserver.port=8080 -Dspring.data.mongodb.host=localhost -Dspring.data.mongodb.port=27017 -Dspring.data.mongodb.database=HospitalDB -jar /api/gestaohospitalar.jar &
-API_PID=$!
-
-echo "Waiting for API to start..."
-for i in {1..60}; do
-  if curl -s http://localhost:8080/v1/hospitais/ > /dev/null 2>&1; then
-    echo "API is ready!"
-    break
-  fi
-  if [ $i -eq 60 ]; then
-    echo "API failed to start in time"
-    exit 1
-  fi
-  sleep 1
-done
-
-echo "Starting mitmproxy..."
-mitmdump -p 9090 --mode reverse:http://localhost:8080/ -s /infrastructure/mitmproxy/store-interactions.py -s /api/auth.py &
-MITM_PID=$!
-
-echo "Waiting for mitmproxy to start..."
-sleep 10
-
-echo "All services started. Waiting for API process..."
-wait $API_PID
+restgym_run_api 8080 \
+    java -javaagent:/infrastructure/jacoco/org.jacoco.agent-0.8.12-runtime.jar=includes=*,output=tcpserver,port=12345,address=127.0.0.1 \
+        -Dfile.encoding=UTF-8 \
+        -Dserver.port=8080 \
+        -Dspring.data.mongodb.host=localhost \
+        -Dspring.data.mongodb.port=27017 \
+        -Dspring.data.mongodb.database=HospitalDB \
+        -jar /api/gestao-hospital-api.jar
